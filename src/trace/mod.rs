@@ -2,7 +2,7 @@ use crate::clock::ClockEvidence;
 use crate::correlate::TimestampSample;
 use crate::elect::{ElectionDecision, ElectionReason};
 use crate::error::{Error, Result};
-use crate::servo::{AdjustmentKind, Estimate, ServoDecision};
+use crate::servo::{AdjustmentKind, DecisionClass, DecisionEvidence, Estimate, ServoDecision, StrategyInfo, WindowIdentity};
 use crate::types::{ClockDomain, ExchangeKey, LockState, SampleDisposition, SourceId, Timestamp};
 use crate::wire::crc32;
 use std::fs::{File, OpenOptions};
@@ -15,13 +15,30 @@ const FILE_HEADER_LEN: u64 = 16;
 const RECORD_HEADER_LEN: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TraceVersion { V1, V2 }
+pub enum TraceVersion { V1, V2, V3 }
 
 impl TraceVersion {
-    fn as_u16(self) -> u16 { match self { Self::V1 => 1, Self::V2 => 2 } }
+    fn as_u16(self) -> u16 { match self { Self::V1 => 1, Self::V2 => 2, Self::V3 => 3 } }
     fn from_u16(value: u16) -> Result<Self> {
-        match value { 1 => Ok(Self::V1), 2 => Ok(Self::V2), other => Err(Error::UnsupportedVersion(other)) }
+        match value { 1 => Ok(Self::V1), 2 => Ok(Self::V2), 3 => Ok(Self::V3), other => Err(Error::UnsupportedVersion(other)) }
     }
+}
+
+/// Manifest marking a capture as a *derived strategy view*.
+///
+/// A view is computed separately from the historical decision ledger: it names
+/// the parent capture and the policy that produced it. Writing a view never
+/// modifies the parent file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ViewManifest {
+    /// Deterministic view identity (derived from parent checksum + policy).
+    pub view_id: u64,
+    pub parent_path: String,
+    pub parent_records: u64,
+    /// CRC-32 of the parent capture bytes at view-creation time.
+    pub parent_crc32: u32,
+    pub strategy: StrategyInfo,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,6 +49,14 @@ pub enum TraceEvent {
     Estimate(Estimate),
     Clock(ClockEvidence),
     Marker { code: u16, at_ns: i64, detail: String },
+    /// V3 authoritative per-sample decision with full window/stat/threshold
+    /// /generation evidence. It is always persisted (durably) before the
+    /// `Estimate` revision record it references.
+    Decision { evidence: DecisionEvidence, estimate: Option<Estimate> },
+    /// V3 strategy descriptor for the decisions written by this writer.
+    Strategy(StrategyInfo),
+    /// V3 marker for a derived, separately-computed strategy view.
+    ViewManifest(ViewManifest),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,6 +102,17 @@ impl TraceWriter {
         self.writer.write_all(&payload)?;
         self.writer.write_all(&checksum.to_be_bytes())?;
         self.next_sequence = self.next_sequence.saturating_add(1);
+        Ok(offset)
+    }
+
+    /// Append a record and force its bytes to stable storage before returning.
+    ///
+    /// The discipline pipeline uses this for decision records: the accept/reject
+    /// decision (and the revision it references) is durable before the
+    /// downstream `Estimate` revision record is appended.
+    pub fn append_durable(&mut self, event: &TraceEvent) -> Result<u64> {
+        let offset = self.append(event)?;
+        self.flush_durable()?;
         Ok(offset)
     }
 
@@ -198,7 +234,10 @@ fn encode_event(event: &TraceEvent, version: TraceVersion) -> Result<Vec<u8>> {
     match event {
         TraceEvent::Sample(sample) => {
             out.push(1);
-            if version == TraceVersion::V2 {
+            // The sample identity triple was introduced in V2 and is carried
+            // unchanged by every later version (including the V3 decision
+            // ledger), so the Decision<->Sample join can use the real key.
+            if version != TraceVersion::V1 {
                 out.extend_from_slice(&sample.key.source.0);
                 out.extend_from_slice(&sample.key.epoch.to_be_bytes());
                 out.push(sample.key.domain);
@@ -246,13 +285,102 @@ fn encode_event(event: &TraceEvent, version: TraceVersion) -> Result<Vec<u8>> {
             out.push(6);
             out.extend_from_slice(&code.to_be_bytes());
             out.extend_from_slice(&at_ns.to_be_bytes());
-            let bytes = detail.as_bytes();
-            if bytes.len() > u16::MAX as usize { return Err(Error::InvalidData("marker detail too long".into())); }
-            out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-            out.extend_from_slice(bytes);
+            put_string(&mut out, detail)?;
+        }
+        TraceEvent::Decision { evidence, estimate } => {
+            if version != TraceVersion::V3 {
+                return Err(Error::InvalidData("full decision evidence requires trace v3".into()));
+            }
+            out.push(7);
+            put_decision_evidence(&mut out, *evidence);
+            out.push(estimate.is_some() as u8);
+            if let Some(estimate) = estimate { put_estimate(&mut out, *estimate); }
+        }
+        TraceEvent::Strategy(strategy) => {
+            if version != TraceVersion::V3 {
+                return Err(Error::InvalidData("strategy manifest requires trace v3".into()));
+            }
+            out.push(8);
+            put_strategy(&mut out, strategy)?;
+        }
+        TraceEvent::ViewManifest(manifest) => {
+            if version != TraceVersion::V3 {
+                return Err(Error::InvalidData("view manifest requires trace v3".into()));
+            }
+            out.push(9);
+            out.extend_from_slice(&manifest.view_id.to_be_bytes());
+            put_string(&mut out, &manifest.parent_path)?;
+            out.extend_from_slice(&manifest.parent_records.to_be_bytes());
+            out.extend_from_slice(&manifest.parent_crc32.to_be_bytes());
+            put_strategy(&mut out, &manifest.strategy)?;
+            put_string(&mut out, &manifest.detail)?;
         }
     }
     Ok(out)
+}
+
+fn put_string(out: &mut Vec<u8>, value: &str) -> Result<()> {
+    let bytes = value.as_bytes();
+    if bytes.len() > u16::MAX as usize { return Err(Error::InvalidData("trace string too long".into())); }
+    out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn put_strategy(out: &mut Vec<u8>, strategy: &StrategyInfo) -> Result<()> {
+    out.push(strategy.policy_code);
+    put_string(out, &strategy.policy_name)?;
+    out.extend_from_slice(&strategy.generation.to_be_bytes());
+    out.extend_from_slice(&strategy.window.to_be_bytes());
+    out.extend_from_slice(&strategy.minimum_lock_samples.to_be_bytes());
+    out.extend_from_slice(&strategy.delay_outlier_floor_ns.to_be_bytes());
+    out.extend_from_slice(&strategy.delay_mad_multiplier.to_be_bytes());
+    out.extend_from_slice(&strategy.step_threshold_ns.to_be_bytes());
+    out.extend_from_slice(&strategy.max_frequency_ppb.to_be_bytes());
+    out.extend_from_slice(&strategy.holdover_base_error_ns.to_be_bytes());
+    out.extend_from_slice(&strategy.holdover_drift_ppb.to_be_bytes());
+    Ok(())
+}
+
+fn put_decision_evidence(out: &mut Vec<u8>, evidence: DecisionEvidence) {
+    out.extend_from_slice(&evidence.decision_id.to_be_bytes());
+    out.extend_from_slice(&evidence.source.0);
+    out.extend_from_slice(&evidence.election_epoch.to_be_bytes());
+    out.push(evidence.domain);
+    out.extend_from_slice(&evidence.sequence.to_be_bytes());
+    out.extend_from_slice(&evidence.completed_at_ns.to_be_bytes());
+    out.extend_from_slice(&evidence.delay_ns.to_be_bytes());
+    out.push(evidence.disposition.as_u8());
+    out.push(evidence.class.as_u8());
+    let window = evidence.window;
+    out.extend_from_slice(&window.window_id.to_be_bytes());
+    out.extend_from_slice(&window.source.0);
+    out.extend_from_slice(&window.election_epoch.to_be_bytes());
+    out.extend_from_slice(&window.capacity_samples.to_be_bytes());
+    out.extend_from_slice(&window.members_before.to_be_bytes());
+    out.extend_from_slice(&window.members_after.to_be_bytes());
+    put_optional_i64(out, window.first_sample_time_ns);
+    put_optional_i64(out, window.last_sample_time_ns);
+    out.extend_from_slice(&evidence.median_delay_ns.to_be_bytes());
+    out.extend_from_slice(&evidence.mad_delay_ns.to_be_bytes());
+    out.extend_from_slice(&evidence.threshold_ns.to_be_bytes());
+    out.extend_from_slice(&evidence.threshold_floor_ns.to_be_bytes());
+    out.extend_from_slice(&evidence.threshold_mad_multiplier.to_be_bytes());
+    out.extend_from_slice(&evidence.deviation_ns.to_be_bytes());
+    out.push(evidence.outlier_test_applied as u8);
+    out.push(evidence.policy_code);
+    out.extend_from_slice(&evidence.policy_generation.to_be_bytes());
+    put_optional_u64(out, evidence.referenced_revision);
+}
+
+fn put_optional_i64(out: &mut Vec<u8>, value: Option<i64>) {
+    out.push(value.is_some() as u8);
+    if let Some(value) = value { out.extend_from_slice(&value.to_be_bytes()); }
+}
+
+fn put_optional_u64(out: &mut Vec<u8>, value: Option<u64>) {
+    out.push(value.is_some() as u8);
+    if let Some(value) = value { out.extend_from_slice(&value.to_be_bytes()); }
 }
 
 fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
@@ -261,7 +389,7 @@ fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
     let mut cursor = Cursor::new(&input[1..]);
     match kind {
         1 => {
-            let (source, epoch, domain) = if version == TraceVersion::V2 {
+            let (source, epoch, domain) = if version != TraceVersion::V1 {
                 (SourceId(cursor.array::<8>()?), cursor.u64()?, cursor.u8()?)
             } else { (SourceId::ZERO, 0, 0) };
             let sequence = cursor.u16()?;
@@ -287,7 +415,11 @@ fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
             let delay_median_ns = cursor.i64()?;
             let delay_mad_ns = cursor.i64()?;
             let estimate = if cursor.u8()? == 0 { None } else { Some(cursor.estimate()?) };
-            Ok(TraceEvent::Servo { decision: ServoDecision { disposition, estimate, delay_median_ns, delay_mad_ns } })
+            // Compact legacy decision records (v1/v2 and the compact companion
+            // in v3) do not carry window/threshold evidence; synthesize a
+            // marker evidence so the struct stays uniform.
+            let evidence = legacy_evidence(disposition, delay_median_ns, delay_mad_ns, estimate.as_ref());
+            Ok(TraceEvent::Servo { decision: ServoDecision { disposition, estimate, delay_median_ns, delay_mad_ns, evidence } })
         }
         4 => Ok(TraceEvent::Estimate(cursor.estimate()?)),
         5 => {
@@ -303,7 +435,55 @@ fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
             let detail = String::from_utf8(cursor.bytes(length)?.to_vec()).map_err(|_| Error::InvalidData("marker utf8".into()))?;
             Ok(TraceEvent::Marker { code, at_ns, detail })
         }
+        7 => {
+            let evidence = cursor.decision_evidence()?;
+            let estimate = if cursor.u8()? == 0 { None } else { Some(cursor.estimate()?) };
+            Ok(TraceEvent::Decision { evidence, estimate })
+        }
+        8 => Ok(TraceEvent::Strategy(cursor.strategy()?)),
+        9 => {
+            let view_id = cursor.u64()?;
+            let parent_path = cursor.string()?;
+            let parent_records = cursor.u64()?;
+            let parent_crc32 = cursor.u32()?;
+            let strategy = cursor.strategy()?;
+            let detail = cursor.string()?;
+            Ok(TraceEvent::ViewManifest(ViewManifest { view_id, parent_path, parent_records, parent_crc32, strategy, detail }))
+        }
         _ => Err(Error::InvalidData(format!("unknown trace event {kind}"))),
+    }
+}
+
+fn legacy_evidence(
+    disposition: SampleDisposition,
+    median: i64,
+    mad: i64,
+    estimate: Option<&Estimate>,
+) -> DecisionEvidence {
+    DecisionEvidence {
+        decision_id: 0,
+        source: estimate.map_or(SourceId::ZERO, |e| e.source),
+        election_epoch: estimate.map_or(0, |e| e.election_epoch),
+        domain: 0,
+        sequence: 0,
+        completed_at_ns: estimate.map_or(0, |e| e.sample_time_ns),
+        delay_ns: 0,
+        disposition,
+        class: disposition.into(),
+        window: WindowIdentity {
+            window_id: 0, source: SourceId::ZERO, election_epoch: 0, capacity_samples: 0,
+            members_before: 0, members_after: 0, first_sample_time_ns: None, last_sample_time_ns: None,
+        },
+        median_delay_ns: median,
+        mad_delay_ns: mad,
+        threshold_ns: 0,
+        threshold_floor_ns: 0,
+        threshold_mad_multiplier: 0,
+        deviation_ns: 0,
+        outlier_test_applied: false,
+        referenced_revision: estimate.map(|e| e.revision),
+        policy_code: 0,
+        policy_generation: 0,
     }
 }
 
@@ -337,9 +517,67 @@ impl<'a> Cursor<'a> {
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> { Ok(self.bytes(N)?.try_into().unwrap()) }
     fn u8(&mut self) -> Result<u8> { Ok(self.array::<1>()?[0]) }
     fn u16(&mut self) -> Result<u16> { Ok(u16::from_be_bytes(self.array()?)) }
+    fn u32(&mut self) -> Result<u32> { Ok(u32::from_be_bytes(self.array()?)) }
     fn u64(&mut self) -> Result<u64> { Ok(u64::from_be_bytes(self.array()?)) }
     fn i64(&mut self) -> Result<i64> { Ok(i64::from_be_bytes(self.array()?)) }
+    fn string(&mut self) -> Result<String> {
+        let length = self.u16()? as usize;
+        String::from_utf8(self.bytes(length)?.to_vec()).map_err(|_| Error::InvalidData("trace string utf8".into()))
+    }
+    fn optional_i64(&mut self) -> Result<Option<i64>> { Ok(if self.u8()? == 0 { None } else { Some(self.i64()?) }) }
+    fn optional_u64(&mut self) -> Result<Option<u64>> { Ok(if self.u8()? == 0 { None } else { Some(self.u64()?) }) }
     fn optional_source(&mut self) -> Result<Option<SourceId>> { Ok(if self.u8()? == 0 { None } else { Some(SourceId(self.array()?)) }) }
+    fn strategy(&mut self) -> Result<StrategyInfo> {
+        let policy_code = self.u8()?;
+        let policy_name = self.string()?;
+        let generation = self.u32()?;
+        Ok(StrategyInfo {
+            policy_code, policy_name, generation,
+            window: self.u64()?,
+            minimum_lock_samples: self.u64()?,
+            delay_outlier_floor_ns: self.i64()?,
+            delay_mad_multiplier: self.i64()?,
+            step_threshold_ns: self.i64()?,
+            max_frequency_ppb: self.i64()?,
+            holdover_base_error_ns: self.u64()?,
+            holdover_drift_ppb: self.u64()?,
+        })
+    }
+    fn decision_evidence(&mut self) -> Result<DecisionEvidence> {
+        let decision_id = self.u64()?;
+        let source = SourceId(self.array::<8>()?);
+        let election_epoch = self.u64()?;
+        let domain = self.u8()?;
+        let sequence = self.u16()?;
+        let completed_at_ns = self.i64()?;
+        let delay_ns = self.i64()?;
+        let disposition = SampleDisposition::from_u8(self.u8()?).ok_or_else(|| Error::InvalidData("sample disposition".into()))?;
+        let class = DecisionClass::from_u8(self.u8()?).ok_or_else(|| Error::InvalidData("decision class".into()))?;
+        let window = WindowIdentity {
+            window_id: self.u64()?,
+            source: SourceId(self.array::<8>()?),
+            election_epoch: self.u64()?,
+            capacity_samples: self.u32()?,
+            members_before: self.u32()?,
+            members_after: self.u32()?,
+            first_sample_time_ns: self.optional_i64()?,
+            last_sample_time_ns: self.optional_i64()?,
+        };
+        Ok(DecisionEvidence {
+            decision_id, source, election_epoch, domain, sequence, completed_at_ns, delay_ns,
+            disposition, class, window,
+            median_delay_ns: self.i64()?,
+            mad_delay_ns: self.i64()?,
+            threshold_ns: self.i64()?,
+            threshold_floor_ns: self.i64()?,
+            threshold_mad_multiplier: self.i64()?,
+            deviation_ns: self.i64()?,
+            outlier_test_applied: self.u8()? != 0,
+            policy_code: self.u8()?,
+            policy_generation: self.u32()?,
+            referenced_revision: self.optional_u64()?,
+        })
+    }
     fn estimate(&mut self) -> Result<Estimate> {
         let revision = self.u64()?;
         let source = SourceId(self.array()?);

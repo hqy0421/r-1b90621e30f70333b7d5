@@ -10,6 +10,7 @@ pub mod correlate;
 pub mod elect;
 pub mod error;
 pub mod lab;
+pub mod replay;
 pub mod servo;
 pub mod trace;
 pub mod types;

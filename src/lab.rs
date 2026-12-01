@@ -2,7 +2,7 @@ use crate::clock::{ClockConfig, ClockEvidence, DisciplinedClock};
 use crate::correlate::{Correlator, CorrelatorConfig, TimestampSample};
 use crate::elect::{ElectionConfig, ElectionDecision, Elector, SourceDataset};
 use crate::error::{Error, Result};
-use crate::servo::{Servo, ServoConfig, ServoDecision};
+use crate::servo::{Servo, ServoConfig, ServoDecision, StrategyInfo};
 use crate::trace::{TraceEvent, TraceVersion, TraceWriter};
 use crate::types::{ClockDomain, ExchangeKey, SourceId, Timestamp};
 use crate::wire::{ClockQuality, Header, Message};
@@ -79,20 +79,69 @@ pub struct Laboratory {
 
 impl Laboratory {
     pub fn new(trace_path: Option<&Path>) -> Result<Self> {
+        let strategy = StrategyInfo::median_mad_v1();
+        let trace = match trace_path {
+            Some(path) => {
+                let mut writer = TraceWriter::create(path, TraceVersion::V3)?;
+                // The strategy manifest is the first record so replay can re-run
+                // the exact policy that produced every decision in this capture.
+                writer.append_durable(&TraceEvent::Strategy(strategy.clone()))?;
+                Some(writer)
+            }
+            None => None,
+        };
         Ok(Self {
             domain_number: 7,
             domain: ClockDomain::Simulated,
             elector: Elector::new(ElectionConfig { qualify_announces: 2, timeout_multiplier: 3, switch_holdoff_ns: 0 }),
             correlator: Correlator::new(CorrelatorConfig::default()),
-            servo: Servo::new(ServoConfig::default()),
+            servo: Servo::new_with_strategy(ServoConfig::default(), strategy),
             clock: DisciplinedClock::new(ClockDomain::Simulated, ClockConfig::default()),
-            trace: trace_path.map(|path| TraceWriter::create(path, TraceVersion::V2)).transpose()?,
+            trace,
         })
     }
 
     fn append(&mut self, event: TraceEvent, report: &mut ScenarioReport) -> Result<()> {
         if let Some(trace) = &mut self.trace { trace.append(&event)?; report.trace_records += 1; }
         Ok(())
+    }
+
+    /// Append and fsync a record before any later revision record is written.
+    fn append_durable(&mut self, event: TraceEvent, report: &mut ScenarioReport) -> Result<()> {
+        if let Some(trace) = &mut self.trace { trace.append_durable(&event)?; report.trace_records += 1; }
+        Ok(())
+    }
+
+    /// Record one completed sample through the servo decision tail.
+    ///
+    /// Persistence order is the core replay invariant: the rich decision
+    /// record (with window identity, median, MAD, threshold, source generation
+    /// and the referenced revision) is synced to the capture *before* the
+    /// `Estimate` revision that the decision produces is appended.
+    fn record_sample_decision(&mut self, sample: TimestampSample, report: &mut ScenarioReport) -> Result<()> {
+        report.samples.push(sample);
+        self.append(TraceEvent::Sample(sample), report)?;
+        let decision = self.servo.ingest(sample);
+        report.servo_decisions.push(decision);
+        let evidence = decision.evidence;
+        self.append_durable(TraceEvent::Decision { evidence, estimate: decision.estimate }, report)?;
+        // Compact companion record keeps the legacy Servo event available.
+        self.append(TraceEvent::Servo { decision }, report)?;
+        if let Some(estimate) = decision.estimate {
+            self.clock.publish(estimate, Timestamp::new(self.domain, estimate.sample_time_ns))?;
+            self.append_durable(TraceEvent::Estimate(estimate), report)?;
+            let evidence = self.clock.read(Timestamp::new(self.domain, sample.completed_at_ns.saturating_add(1_000_000)))?;
+            report.clock_reads.push(evidence);
+            self.append(TraceEvent::Clock(evidence), report)?;
+        }
+        Ok(())
+    }
+
+    /// Inject a sample that did not come through the wire correlator (used to
+    /// exercise generation-gate rejection of an old-generation sample after a
+    /// source failover). It goes through the same durable decision tail.
+    pub fn ingest_captured_sample(&mut self, sample: TimestampSample, report: &mut ScenarioReport) -> Result<()> {
+        self.record_sample_decision(sample, report)
     }
 
     pub fn announce(&mut self, source: SimulatedSource, sequence: u16, now_ns: i64, report: &mut ScenarioReport) -> Result<()> {
@@ -136,18 +185,7 @@ impl Laboratory {
             let result = self.correlator.ingest(&message, local_timestamp, t3)?;
             if let Some(sample) = result.sample {
                 if sample.key.epoch != epoch { return Err(Error::StaleEpoch { expected: epoch, actual: sample.key.epoch }); }
-                report.samples.push(sample);
-                self.append(TraceEvent::Sample(sample), report)?;
-                let decision = self.servo.ingest(sample);
-                report.servo_decisions.push(decision);
-                self.append(TraceEvent::Servo { decision }, report)?;
-                if let Some(estimate) = decision.estimate {
-                    self.clock.publish(estimate, Timestamp::new(self.domain, t3))?;
-                    self.append(TraceEvent::Estimate(estimate), report)?;
-                    let evidence = self.clock.read(Timestamp::new(self.domain, t3.saturating_add(1_000_000)))?;
-                    report.clock_reads.push(evidence);
-                    self.append(TraceEvent::Clock(evidence), report)?;
-                }
+                self.record_sample_decision(sample, report)?;
             }
         }
         Ok(())
@@ -190,6 +228,38 @@ pub fn run_scenario(name: &str, trace_path: Option<&Path>) -> Result<ScenarioRep
             for (index, sequence) in [65534u16, 65535, 0, 1, 2, 3, 4].into_iter().enumerate() {
                 lab.exchange(primary, sequence, 1_000_000_000 * (index as i64 + 1), &mut report)?;
             }
+        }
+        "decision-catalog" => {
+            // Warm the primary window to Locked with six clean samples.
+            for sequence in 1..=6 { lab.exchange(primary, sequence, 1_000_000_000 * sequence as i64, &mut report)?; }
+            // (1) Statistical anomaly: a single large path-delay spike. The raw
+            // sample is retained; the MAD gate rejects it with full evidence.
+            let spiked = SimulatedSource { forward_delay_ns: 2_500_000, ..primary };
+            lab.exchange(spiked, 7, 7_000_000_000, &mut report)?;
+            // (2) Input gate: physically impossible negative path delay, kept
+            // in the capture but classified separately from the MAD anomaly.
+            let negative = SimulatedSource { forward_delay_ns: -60_000, reverse_delay_ns: -60_000, ..primary };
+            lab.exchange(negative, 8, 8_000_000_000, &mut report)?;
+            // (3) Election failover advances the source-selection generation.
+            for sequence in 3..=5 { lab.announce(backup, sequence, 9_500_000_000 + sequence as i64, &mut report)?; }
+            lab.tick(10_000_000_000, &mut report)?;
+            // (4) Generation gate: a sample tagged with the OLD primary epoch
+            // arrives after the epoch boundary and is rejected as stale.
+            let stale = TimestampSample {
+                key: ExchangeKey { source: primary.id, domain: 7, sequence: 99, epoch: 1 },
+                timestamp_domain: ClockDomain::Simulated,
+                t1_master_send: 0, t2_local_receive: 0, t3_local_send: 0, t4_master_receive: 0,
+                sync_correction_ns: 0, delay_correction_ns: 0, offset_ns: 12_000,
+                mean_path_delay_ns: 100_000, completed_at_ns: 10_500_000_000,
+            };
+            lab.ingest_captured_sample(stale, &mut report)?;
+            // The new generation builds its own window and accepts samples.
+            for (index, sequence) in [20u16, 21].into_iter().enumerate() {
+                lab.exchange(backup, sequence, 11_000_000_000 + index as i64 * 1_000_000_000, &mut report)?;
+            }
+            report.notes.push(
+                "decision catalog records a MAD outlier, a negative-delay gate rejection and a stale-generation rejection as distinct classes".into(),
+            );
         }
         other => return Err(Error::InvalidData(format!("unknown scenario {other}"))),
     }

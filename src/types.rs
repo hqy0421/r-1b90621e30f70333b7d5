@@ -136,4 +136,15 @@ impl SampleDisposition {
             _ => None,
         }
     }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::DelayOutlier => "delay_outlier",
+            Self::NegativeDelay => "negative_delay",
+            Self::StaleEpoch => "stale_epoch",
+            Self::DomainMismatch => "domain_mismatch",
+            Self::Duplicate => "duplicate",
+        }
+    }
 }
